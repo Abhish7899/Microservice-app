@@ -127,10 +127,17 @@ pipeline {
                 stage('Build & Push task-service') {
                     steps {
                         script {
-                            echo "Building and tagging task-service image: ${env.TASK_ECR_URL}:${IMAGE_TAG}"
+                            def REPO_URL = env.TASK_ECR_URL
                             sh """
-                                docker build -t ${env.TASK_ECR_URL}:${IMAGE_TAG} ./task-service
-                                docker push ${env.TASK_ECR_URL}:${IMAGE_TAG}
+                                if aws ecr describe-images \
+                                  --repository-name task-service \
+                                  --image-ids imageTag="${IMAGE_TAG}" \
+                                  --region "${AWS_REGION}" >/dev/null 2>&1; then
+                                  echo "[INFO] Immutable image task-service:${IMAGE_TAG} already exists in ECR. Skipping build & push and reusing existing artifact."
+                                else
+                                  docker build -t "${REPO_URL}:${IMAGE_TAG}" ./task-service
+                                  docker push "${REPO_URL}:${IMAGE_TAG}"
+                                fi
                             """
                         }
                     }
@@ -138,10 +145,17 @@ pipeline {
                 stage('Build & Push stats-service') {
                     steps {
                         script {
-                            echo "Building and tagging stats-service image: ${env.STATS_ECR_URL}:${IMAGE_TAG}"
+                            def REPO_URL = env.STATS_ECR_URL
                             sh """
-                                docker build -t ${env.STATS_ECR_URL}:${IMAGE_TAG} ./stats-service
-                                docker push ${env.STATS_ECR_URL}:${IMAGE_TAG}
+                                if aws ecr describe-images \
+                                  --repository-name stats-service \
+                                  --image-ids imageTag="${IMAGE_TAG}" \
+                                  --region "${AWS_REGION}" >/dev/null 2>&1; then
+                                  echo "[INFO] Immutable image stats-service:${IMAGE_TAG} already exists in ECR. Skipping build & push and reusing existing artifact."
+                                else
+                                  docker build -t "${REPO_URL}:${IMAGE_TAG}" ./stats-service
+                                  docker push "${REPO_URL}:${IMAGE_TAG}"
+                                fi
                             """
                         }
                     }
@@ -149,10 +163,17 @@ pipeline {
                 stage('Build & Push frontend-service') {
                     steps {
                         script {
-                            echo "Building and tagging frontend-service image: ${env.FRONTEND_ECR_URL}:${IMAGE_TAG}"
+                            def REPO_URL = env.FRONTEND_ECR_URL
                             sh """
-                                docker build -t ${env.FRONTEND_ECR_URL}:${IMAGE_TAG} ./frontend-service
-                                docker push ${env.FRONTEND_ECR_URL}:${IMAGE_TAG}
+                                if aws ecr describe-images \
+                                  --repository-name frontend-service \
+                                  --image-ids imageTag="${IMAGE_TAG}" \
+                                  --region "${AWS_REGION}" >/dev/null 2>&1; then
+                                  echo "[INFO] Immutable image frontend-service:${IMAGE_TAG} already exists in ECR. Skipping build & push and reusing existing artifact."
+                                else
+                                  docker build -t "${REPO_URL}:${IMAGE_TAG}" ./frontend-service
+                                  docker push "${REPO_URL}:${IMAGE_TAG}"
+                                fi
                             """
                         }
                     }
