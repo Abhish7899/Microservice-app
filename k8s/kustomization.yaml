@@ -13,11 +13,11 @@ resources:
 # Jenkins updates newName/newTag below per commit; ArgoCD renders immutable ECR URIs.
 images:
   - name: TASK_IMAGE_PLACEHOLDER
-    newName: TASK_IMAGE_PLACEHOLDER
-    newTag: latest
+    newName: 297681905096.dkr.ecr.ap-southeast-2.amazonaws.com/task-service
+    newTag: sha-0c00465
   - name: STATS_IMAGE_PLACEHOLDER
-    newName: STATS_IMAGE_PLACEHOLDER
-    newTag: latest
+    newName: 297681905096.dkr.ecr.ap-southeast-2.amazonaws.com/stats-service
+    newTag: sha-0c00465
   - name: FRONTEND_IMAGE_PLACEHOLDER
-    newName: FRONTEND_IMAGE_PLACEHOLDER
-    newTag: latest
+    newName: 297681905096.dkr.ecr.ap-southeast-2.amazonaws.com/frontend-service
+    newTag: sha-0c00465
