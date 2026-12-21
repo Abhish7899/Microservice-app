@@ -1,14 +1,16 @@
 // =============================================================================
-// Stage 3 Declarative Jenkins Pipeline: Microservices CI/CD to AWS Kubernetes
+// Stage 3 Declarative Jenkins Pipeline: ArgoCD GitOps CI/CD to AWS Kubernetes
 // =============================================================================
 // Key Architectural Highlights:
-// 1. Immutable ECR Image Tagging (sha-${GIT_COMMIT[0..6]})
-// 2. Parallel Multi-Service Docker Build & ECR Push
-// 3. AWS IAM Instance Profile Authentication (Zero static access keys)
-// 4. Dynamic Infrastructure Discovery via AWS SSM Parameter Store
-// 5. AWS Secrets Manager to Kubernetes Secret Synchronization (Masked in logs)
-// 6. Completely Private Cluster Deployment via AWS Systems Manager (SSM)
-// 7. Automated Zero-Downtime Rollout Verification & Auto-Rollback on Failure
+// 1. [skip ci] loop prevention for automated GitOps tag-update commits
+// 2. Immutable ECR Image Tagging (sha-${GIT_COMMIT[0..6]})
+// 3. Parallel Multi-Service Docker Build & Idempotent ECR Push
+// 4. AWS IAM Instance Profile Authentication (Zero static access keys)
+// 5. Dynamic Infrastructure Discovery via AWS SSM Parameter Store
+// 6. AWS Secrets Manager -> Kubernetes Secret sync via SSM (masked in logs)
+// 7. GitOps Pull Model: Updates k8s/kustomization.yaml & pushes to main;
+//    ArgoCD reconciles the prod namespace automatically
+// 8. Retry-based ALB smoke tests accounting for ArgoCD ~3-min poll interval
 // =============================================================================
 
 pipeline {
@@ -31,11 +33,24 @@ pipeline {
 
     stages {
         // ---------------------------------------------------------------------
-        // Stage 1: Discovery & Dynamic Parameter Resolution
+        // Stage 1: Loop Prevention, Discovery & Dynamic Parameter Resolution
         // ---------------------------------------------------------------------
         stage('Init & Fetch AWS Metadata') {
             steps {
                 script {
+                    def lastCommitMsg = sh(
+                        script: 'git log -1 --pretty=%B',
+                        returnStdout: true
+                    ).trim()
+
+                    if (lastCommitMsg.contains('[skip ci]')) {
+                        env.SKIP_BUILD = 'true'
+                        echo "[INFO] Commit message contains [skip ci]. Skipping build, secret sync, GitOps push, and smoke test stages."
+                        return
+                    }
+
+                    env.SKIP_BUILD = 'false'
+
                     echo "=========================================================="
                     echo " Stage 1: Resolving Infrastructure Metadata via AWS SSM   "
                     echo " Target Region : ${AWS_REGION}                            "
@@ -70,7 +85,7 @@ pipeline {
                         returnStdout: true
                     ).trim()
 
-                    // Identify Kubernetes Master Node EC2 Instance ID for SSM Remote Execution
+                    // Identify Kubernetes Master Node EC2 Instance ID for SSM Secret Sync
                     env.MASTER_INSTANCE_ID = sh(
                         script: """
                             aws ec2 describe-instances \
@@ -91,10 +106,10 @@ pipeline {
                     echo " - task-service ECR    : ${env.TASK_ECR_URL}"
                     echo " - stats-service ECR   : ${env.STATS_ECR_URL}"
                     echo " - frontend-service ECR: ${env.FRONTEND_ECR_URL}"
-                    echo " - ECR Registry Host: ${env.ECR_REGISTRY}"
-                    echo " - RDS Endpoint     : ${env.RDS_ENDPOINT}"
-                    echo " - ALB Public DNS   : ${env.ALB_DNS}"
-                    echo " - Master EC2 ID    : ${env.MASTER_INSTANCE_ID}"
+                    echo " - ECR Registry Host   : ${env.ECR_REGISTRY}"
+                    echo " - RDS Endpoint        : ${env.RDS_ENDPOINT}"
+                    echo " - ALB Public DNS      : ${env.ALB_DNS}"
+                    echo " - Master EC2 ID       : ${env.MASTER_INSTANCE_ID}"
 
                     if (!env.MASTER_INSTANCE_ID || env.MASTER_INSTANCE_ID == 'None') {
                         error("Unable to discover running Kubernetes Master EC2 instance with tag Role=k8s-master in ${AWS_REGION}")
@@ -107,13 +122,17 @@ pipeline {
         // Stage 2: Authenticate Docker to Amazon ECR
         // ---------------------------------------------------------------------
         stage('ECR Login') {
+            when {
+                expression { env.SKIP_BUILD != 'true' }
+            }
             steps {
                 script {
                     echo "Authenticating Docker CLI to Amazon ECR via IAM Instance Profile..."
-                    sh """
-                        aws ecr get-login-password --region ${AWS_REGION} | \
-                        docker login --username AWS --password-stdin ${env.ECR_REGISTRY}
-                    """
+                    sh '''
+                        set -eu
+                        aws ecr get-login-password --region "$AWS_REGION" | \
+                            docker login --username AWS --password-stdin "$ECR_REGISTRY"
+                    '''
                 }
             }
         }
@@ -122,120 +141,123 @@ pipeline {
         // Stage 3: Parallel Docker Image Build & Push to Amazon ECR
         // ---------------------------------------------------------------------
         stage('Docker Build & Push to ECR') {
+            when {
+                expression { env.SKIP_BUILD != 'true' }
+            }
             failFast true
             parallel {
                 stage('Build & Push task-service') {
                     steps {
-                        script {
-                            def REPO_URL = env.TASK_ECR_URL
-                            sh """
-                                if aws ecr describe-images \
-                                  --repository-name task-service \
-                                  --image-ids imageTag="${IMAGE_TAG}" \
-                                  --region "${AWS_REGION}" >/dev/null 2>&1; then
-                                  echo "[INFO] Immutable image task-service:${IMAGE_TAG} already exists in ECR. Skipping build & push and reusing existing artifact."
-                                else
-                                  docker build -t "${REPO_URL}:${IMAGE_TAG}" ./task-service
-                                  docker push "${REPO_URL}:${IMAGE_TAG}"
-                                fi
-                            """
-                        }
+                        sh '''
+                            set -eu
+                            if aws ecr describe-images \
+                                --repository-name task-service \
+                                --image-ids imageTag="${IMAGE_TAG}" \
+                                --region "${AWS_REGION}" >/dev/null 2>&1; then
+                                echo "[INFO] Immutable image task-service:${IMAGE_TAG} already exists in ECR. Skipping build & push and reusing existing artifact."
+                            else
+                                docker build -t "${TASK_ECR_URL}:${IMAGE_TAG}" ./task-service
+                                docker push "${TASK_ECR_URL}:${IMAGE_TAG}"
+                            fi
+                        '''
                     }
                 }
                 stage('Build & Push stats-service') {
                     steps {
-                        script {
-                            def REPO_URL = env.STATS_ECR_URL
-                            sh """
-                                if aws ecr describe-images \
-                                  --repository-name stats-service \
-                                  --image-ids imageTag="${IMAGE_TAG}" \
-                                  --region "${AWS_REGION}" >/dev/null 2>&1; then
-                                  echo "[INFO] Immutable image stats-service:${IMAGE_TAG} already exists in ECR. Skipping build & push and reusing existing artifact."
-                                else
-                                  docker build -t "${REPO_URL}:${IMAGE_TAG}" ./stats-service
-                                  docker push "${REPO_URL}:${IMAGE_TAG}"
-                                fi
-                            """
-                        }
+                        sh '''
+                            set -eu
+                            if aws ecr describe-images \
+                                --repository-name stats-service \
+                                --image-ids imageTag="${IMAGE_TAG}" \
+                                --region "${AWS_REGION}" >/dev/null 2>&1; then
+                                echo "[INFO] Immutable image stats-service:${IMAGE_TAG} already exists in ECR. Skipping build & push and reusing existing artifact."
+                            else
+                                docker build -t "${STATS_ECR_URL}:${IMAGE_TAG}" ./stats-service
+                                docker push "${STATS_ECR_URL}:${IMAGE_TAG}"
+                            fi
+                        '''
                     }
                 }
                 stage('Build & Push frontend-service') {
                     steps {
-                        script {
-                            def REPO_URL = env.FRONTEND_ECR_URL
-                            sh """
-                                if aws ecr describe-images \
-                                  --repository-name frontend-service \
-                                  --image-ids imageTag="${IMAGE_TAG}" \
-                                  --region "${AWS_REGION}" >/dev/null 2>&1; then
-                                  echo "[INFO] Immutable image frontend-service:${IMAGE_TAG} already exists in ECR. Skipping build & push and reusing existing artifact."
-                                else
-                                  docker build -t "${REPO_URL}:${IMAGE_TAG}" ./frontend-service
-                                  docker push "${REPO_URL}:${IMAGE_TAG}"
-                                fi
-                            """
-                        }
+                        sh '''
+                            set -eu
+                            if aws ecr describe-images \
+                                --repository-name frontend-service \
+                                --image-ids imageTag="${IMAGE_TAG}" \
+                                --region "${AWS_REGION}" >/dev/null 2>&1; then
+                                echo "[INFO] Immutable image frontend-service:${IMAGE_TAG} already exists in ECR. Skipping build & push and reusing existing artifact."
+                            else
+                                docker build -t "${FRONTEND_ECR_URL}:${IMAGE_TAG}" ./frontend-service
+                                docker push "${FRONTEND_ECR_URL}:${IMAGE_TAG}"
+                            fi
+                        '''
                     }
                 }
             }
         }
 
         // ---------------------------------------------------------------------
-        // Stage 3: Sync RDS Credentials from AWS Secrets Manager to K8s Secret
+        // Stage 4: Sync RDS Credentials from AWS Secrets Manager to K8s Secret
+        // (Managed out-of-band from Git so no credentials ever enter GitOps repo)
         // ---------------------------------------------------------------------
         stage('Sync RDS Secret to K8s') {
+            when {
+                expression { env.SKIP_BUILD != 'true' }
+            }
             steps {
                 script {
                     echo "Retrieving RDS Master User Secret and updating Kubernetes Secret 'db-credentials'..."
                     // Wrapped in set +x to strictly prevent secrets or sensitive strings from leaking into Jenkins logs
-                    sh """
+                    sh '''
                         set +x
+                        set -eu
+                        trap 'rm -f /tmp/ssm-secret-params.json' EXIT
+
                         echo "[INFO] Fetching RDS master user secret ARN..."
-                        RDS_SECRET_ARN=\$(aws rds describe-db-instances \
+                        RDS_SECRET_ARN=$(aws rds describe-db-instances \
                             --db-instance-identifier rds-prod-postgres \
                             --query "DBInstances[0].MasterUserSecret.SecretArn" \
                             --output text \
-                            --region ${AWS_REGION})
+                            --region "$AWS_REGION")
 
-                        if [ -z "\$RDS_SECRET_ARN" ] || [ "\$RDS_SECRET_ARN" = "None" ]; then
+                        if [ -z "$RDS_SECRET_ARN" ] || [ "$RDS_SECRET_ARN" = "None" ]; then
                             echo "[ERROR] Could not find MasterUserSecret for RDS instance rds-prod-postgres"
                             exit 1
                         fi
 
                         echo "[INFO] Retrieving SecretString from AWS Secrets Manager..."
-                        SECRET_JSON=\$(aws secretsmanager get-secret-value \
-                            --secret-id "\$RDS_SECRET_ARN" \
+                        SECRET_JSON=$(aws secretsmanager get-secret-value \
+                            --secret-id "$RDS_SECRET_ARN" \
                             --query SecretString \
                             --output text \
-                            --region ${AWS_REGION})
+                            --region "$AWS_REGION")
 
-                        DB_USER=\$(echo "\$SECRET_JSON" | grep -o '"username": *"[^"]*"' | sed 's/"username": *"//;s/"//')
-                        DB_PASS=\$(echo "\$SECRET_JSON" | grep -o '"password": *"[^"]*"' | sed 's/"password": *"//;s/"//')
-                        DB_HOST=\$(echo "${env.RDS_ENDPOINT}" | cut -d: -f1)
-                        DB_PORT=\$(echo "${env.RDS_ENDPOINT}" | cut -d: -f2)
+                        DB_USER=$(echo "$SECRET_JSON" | grep -o '"username": *"[^"]*"' | sed 's/"username": *"//;s/"//')
+                        DB_PASS=$(echo "$SECRET_JSON" | grep -o '"password": *"[^"]*"' | sed 's/"password": *"//;s/"//')
+                        DB_HOST=$(echo "$RDS_ENDPOINT" | cut -d: -f1)
+                        DB_PORT=$(echo "$RDS_ENDPOINT" | cut -d: -f2)
 
-                        DB_NAME=\$(aws rds describe-db-instances \
+                        DB_NAME=$(aws rds describe-db-instances \
                             --db-instance-identifier rds-prod-postgres \
                             --query "DBInstances[0].DBName" \
                             --output text \
-                            --region ${AWS_REGION})
-                        if [ -z "\$DB_NAME" ] || [ "\$DB_NAME" = "None" ]; then
+                            --region "$AWS_REGION")
+                        if [ -z "$DB_NAME" ] || [ "$DB_NAME" = "None" ]; then
                             DB_NAME="taskdb"
                         fi
 
                         # Encode special characters in password for valid URL construction
-                        ENCODED_PASS=\$(python3 -c "import urllib.parse, sys; print(urllib.parse.quote_plus(sys.argv[1]))" "\$DB_PASS" 2>/dev/null || python -c "import urllib.parse, sys; print(urllib.parse.quote_plus(sys.argv[1]))" "\$DB_PASS")
-                        DATABASE_URL="postgresql://\${DB_USER}:\${ENCODED_PASS}@\${DB_HOST}:\${DB_PORT}/\${DB_NAME}"
+                        ENCODED_PASS=$(python3 -c "import urllib.parse, sys; print(urllib.parse.quote_plus(sys.argv[1]))" "$DB_PASS" 2>/dev/null || python -c "import urllib.parse, sys; print(urllib.parse.quote_plus(sys.argv[1]))" "$DB_PASS")
+                        DATABASE_URL="postgresql://${DB_USER}:${ENCODED_PASS}@${DB_HOST}:${DB_PORT}/${DB_NAME}"
 
                         echo "[INFO] Preparing encoded Kubernetes secret creation payload..."
-                        # Base64 encode the values for direct remote execution
-                        B64_DB_URL=\$(echo -n "\$DATABASE_URL" | base64 | tr -d '\n')
-                        B64_DB_USER=\$(echo -n "\$DB_USER" | base64 | tr -d '\n')
-                        B64_DB_PASS=\$(echo -n "\$DB_PASS" | base64 | tr -d '\n')
+                        B64_DB_URL=$(printf '%s' "$DATABASE_URL" | base64 | tr -d '\n')
+                        B64_DB_USER=$(printf '%s' "$DB_USER" | base64 | tr -d '\n')
+                        B64_DB_PASS=$(printf '%s' "$DB_PASS" | base64 | tr -d '\n')
 
                         # Build the full secret manifest in base64 to eliminate newline and quote escaping issues
-                        B64_SECRET_MANIFEST=\$(cat <<EOF | base64 | tr -d '\n'
+                        B64_SECRET_MANIFEST=$(cat <<EOF | base64 | tr -d '\n'
 apiVersion: v1
 kind: Secret
 metadata:
@@ -243,9 +265,9 @@ metadata:
   namespace: ${K8S_NAMESPACE}
 type: Opaque
 data:
-  DATABASE_URL: \${B64_DB_URL}
-  POSTGRES_USER: \${B64_DB_USER}
-  POSTGRES_PASSWORD: \${B64_DB_PASS}
+  DATABASE_URL: ${B64_DB_URL}
+  POSTGRES_USER: ${B64_DB_USER}
+  POSTGRES_PASSWORD: ${B64_DB_PASS}
 EOF
 )
 
@@ -253,190 +275,189 @@ EOF
 {
   "commands": [
     "export KUBECONFIG=/etc/kubernetes/admin.conf",
-    "echo '\${B64_SECRET_MANIFEST}' | base64 -d | kubectl apply -f -"
+    "echo '${B64_SECRET_MANIFEST}' | base64 -d | kubectl apply -f -"
   ]
 }
 EOF
 
                         echo "[INFO] Dispatching secret update to Master EC2 via AWS SSM..."
-                        CMD_ID=\$(aws ssm send-command \
-                            --instance-ids "${env.MASTER_INSTANCE_ID}" \
+                        CMD_ID=$(aws ssm send-command \
+                            --instance-ids "$MASTER_INSTANCE_ID" \
                             --document-name "AWS-RunShellScript" \
                             --comment "Sync RDS Credentials to K8s Secret" \
                             --parameters file:///tmp/ssm-secret-params.json \
                             --query "Command.CommandId" \
                             --output text \
-                            --region ${AWS_REGION})
+                            --region "$AWS_REGION")
                         rm -f /tmp/ssm-secret-params.json
 
                         aws ssm wait command-executed \
-                            --command-id "\$CMD_ID" \
-                            --instance-id "${env.MASTER_INSTANCE_ID}" \
-                            --region ${AWS_REGION} || true
+                            --command-id "$CMD_ID" \
+                            --instance-id "$MASTER_INSTANCE_ID" \
+                            --region "$AWS_REGION" || true
 
-                        STATUS=\$(aws ssm get-command-invocation \
-                            --command-id "\$CMD_ID" \
-                            --instance-id "${env.MASTER_INSTANCE_ID}" \
+                        STATUS=$(aws ssm get-command-invocation \
+                            --command-id "$CMD_ID" \
+                            --instance-id "$MASTER_INSTANCE_ID" \
                             --query "Status" \
                             --output text \
-                            --region ${AWS_REGION})
+                            --region "$AWS_REGION")
 
-                        echo "Secret sync execution status: \$STATUS"
+                        echo "Secret sync execution status: $STATUS"
                         aws ssm get-command-invocation \
-                            --command-id "\$CMD_ID" \
-                            --instance-id "${env.MASTER_INSTANCE_ID}" \
+                            --command-id "$CMD_ID" \
+                            --instance-id "$MASTER_INSTANCE_ID" \
                             --query "StandardOutputContent" \
                             --output text \
-                            --region ${AWS_REGION} || true
+                            --region "$AWS_REGION" || true
 
-                        if [ "\$STATUS" != "Success" ]; then
-                            echo "[ERROR] SSM Command failed with status \$STATUS"
+                        if [ "$STATUS" != "Success" ]; then
+                            echo "[ERROR] SSM Command failed with status $STATUS"
                             aws ssm get-command-invocation \
-                                --command-id "\$CMD_ID" \
-                                --instance-id "${env.MASTER_INSTANCE_ID}" \
+                                --command-id "$CMD_ID" \
+                                --instance-id "$MASTER_INSTANCE_ID" \
                                 --query "StandardErrorContent" \
                                 --output text \
-                                --region ${AWS_REGION} || true
+                                --region "$AWS_REGION" || true
                             exit 1
                         fi
 
                         echo "[SUCCESS] Secret 'db-credentials' successfully synced to namespace ${K8S_NAMESPACE}."
-                    """
+                    '''
                 }
             }
         }
 
         // ---------------------------------------------------------------------
-        // Stage 4: Deploy Rendered Manifests & Verify Rollout via AWS SSM
+        // Stage 5: Update Kustomize Image Tags & Push to Git (ArgoCD Pull Model)
         // ---------------------------------------------------------------------
-        stage('Deploy Manifests & Verify Rollout') {
+        stage('Update GitOps Manifest & Push') {
+            when {
+                expression { env.SKIP_BUILD != 'true' }
+            }
             steps {
                 script {
-                    echo "Rendering Kubernetes manifests with immutable image tag: ${IMAGE_TAG}..."
-                    sh """
-                        rm -rf /tmp/k8s-rendered && mkdir -p /tmp/k8s-rendered
-                        cp k8s/*.yaml /tmp/k8s-rendered/
+                    echo "Updating k8s/kustomization.yaml with immutable image tag: ${IMAGE_TAG}..."
+                    withCredentials([usernamePassword(
+                        credentialsId: 'github-gitops-pat',
+                        usernameVariable: 'GIT_USER',
+                        passwordVariable: 'GIT_TOKEN'
+                    )]) {
+                        sh '''
+                            set +x
+                            set -eu
 
-                        # Substitute image placeholders with exact ECR immutable URIs
-                        sed -i 's|TASK_IMAGE_PLACEHOLDER|${env.TASK_ECR_URL}:${IMAGE_TAG}|g' /tmp/k8s-rendered/task-service.yaml
-                        sed -i 's|STATS_IMAGE_PLACEHOLDER|${env.STATS_ECR_URL}:${IMAGE_TAG}|g' /tmp/k8s-rendered/stats-service.yaml
-                        sed -i 's|FRONTEND_IMAGE_PLACEHOLDER|${env.FRONTEND_ECR_URL}:${IMAGE_TAG}|g' /tmp/k8s-rendered/frontend-service.yaml
+                            ASKPASS_SCRIPT=$(mktemp /tmp/git-askpass-XXXXXX.sh)
+                            trap 'rm -f "$ASKPASS_SCRIPT"' EXIT
 
-                        echo "Creating compressed base64 payload of rendered manifests..."
-                        MANIFEST_PAYLOAD=\$(tar -czf - -C /tmp/k8s-rendered . | base64 | tr -d '\n')
+                            PY_BIN="python3"
+                            command -v python3 >/dev/null 2>&1 || PY_BIN="python"
 
-                        echo "Dispatching deployment and rollout verification to Master EC2 via AWS SSM..."
-                        cat << EOF > /tmp/ssm-deploy-params.json
-{
-  "commands": [
-    "export KUBECONFIG=/etc/kubernetes/admin.conf",
-    "mkdir -p /tmp/k8s-deploy",
-    "echo '\${MANIFEST_PAYLOAD}' | base64 -d | tar -xzf - -C /tmp/k8s-deploy",
-    "kubectl apply -f /tmp/k8s-deploy/configmap.yaml",
-    "kubectl apply -f /tmp/k8s-deploy/task-service.yaml",
-    "kubectl apply -f /tmp/k8s-deploy/stats-service.yaml",
-    "kubectl apply -f /tmp/k8s-deploy/frontend-service.yaml",
-    "kubectl apply -f /tmp/k8s-deploy/ingress.yaml",
-    "kubectl rollout status deployment/task-service -n ${K8S_NAMESPACE} --timeout=180s",
-    "kubectl rollout status deployment/stats-service -n ${K8S_NAMESPACE} --timeout=180s",
-    "kubectl rollout status deployment/frontend-service -n ${K8S_NAMESPACE} --timeout=180s",
-    "rm -rf /tmp/k8s-deploy"
-  ]
-}
+                            "$PY_BIN" - <<'PYEOF'
+import os, pathlib, re, sys
+
+kpath = pathlib.Path("k8s/kustomization.yaml")
+text = kpath.read_text(encoding="utf-8")
+
+image_tag = os.environ["IMAGE_TAG"]
+updates = [
+    ("TASK_IMAGE_PLACEHOLDER", os.environ["TASK_ECR_URL"]),
+    ("STATS_IMAGE_PLACEHOLDER", os.environ["STATS_ECR_URL"]),
+    ("FRONTEND_IMAGE_PLACEHOLDER", os.environ["FRONTEND_ECR_URL"]),
+]
+
+for placeholder, new_name in updates:
+    pattern = re.compile(
+        r"(- name: " + re.escape(placeholder) + r"\r?\n"
+        r"\s+newName:\s*)[^\r\n]+(\r?\n"
+        r"\s+newTag:\s*)[^\r\n]+"
+    )
+    text, count = pattern.subn(lambda m: f"{m.group(1)}{new_name}{m.group(2)}{image_tag}", text)
+    if count != 1:
+        print(f"[ERROR] Expected exactly 1 image entry for {placeholder} in {kpath}, found {count}", file=sys.stderr)
+        sys.exit(1)
+
+kpath.write_text(text, encoding="utf-8")
+print(f"[INFO] Updated {kpath} with tag {image_tag}")
+PYEOF
+
+                            if git diff --quiet k8s/kustomization.yaml; then
+                                echo "[INFO] k8s/kustomization.yaml is already up to date for ${IMAGE_TAG}. Skipping Git commit & push."
+                                exit 0
+                            fi
+
+                            git config user.name "Jenkins GitOps Bot"
+                            git config user.email "jenkins-gitops@local"
+
+                            git add k8s/kustomization.yaml
+                            git commit -m "chore(gitops): update prod image tags to ${IMAGE_TAG} [skip ci]"
+
+                            cat <<'EOF' > "$ASKPASS_SCRIPT"
+#!/bin/sh
+case "$1" in
+    *Username*) printf '%s\n' "$GIT_USER" ;;
+    *Password*) printf '%s\n' "$GIT_TOKEN" ;;
+    *)          printf '\n' ;;
+esac
 EOF
+                            chmod 700 "$ASKPASS_SCRIPT"
 
-                        CMD_ID=\$(aws ssm send-command \
-                            --instance-ids "${env.MASTER_INSTANCE_ID}" \
-                            --document-name "AWS-RunShellScript" \
-                            --comment "Stage 3 Kubernetes Application Deployment" \
-                            --parameters file:///tmp/ssm-deploy-params.json \
-                            --query "Command.CommandId" \
-                            --output text \
-                            --region ${AWS_REGION})
-                        rm -f /tmp/ssm-deploy-params.json
+                            echo "[INFO] Rebasing onto origin/main and pushing GitOps commit..."
+                            GIT_ASKPASS="$ASKPASS_SCRIPT" GIT_TERMINAL_PROMPT=0 git pull --rebase origin main
+                            GIT_ASKPASS="$ASKPASS_SCRIPT" GIT_TERMINAL_PROMPT=0 git push origin HEAD:main
 
-                        echo "Waiting for SSM deployment command execution (Command ID: \$CMD_ID)..."
-                        aws ssm wait command-executed \
-                            --command-id "\$CMD_ID" \
-                            --instance-id "${env.MASTER_INSTANCE_ID}" \
-                            --region ${AWS_REGION} || true
-
-                        STATUS=\$(aws ssm get-command-invocation \
-                            --command-id "\$CMD_ID" \
-                            --instance-id "${env.MASTER_INSTANCE_ID}" \
-                            --query "Status" \
-                            --output text \
-                            --region ${AWS_REGION})
-
-                        echo "Deployment execution status: \$STATUS"
-                        aws ssm get-command-invocation \
-                            --command-id "\$CMD_ID" \
-                            --instance-id "${env.MASTER_INSTANCE_ID}" \
-                            --query "StandardOutputContent" \
-                            --output text \
-                            --region ${AWS_REGION} || true
-
-                        if [ "\$STATUS" != "Success" ]; then
-                            echo "[ERROR] Deployment failed on Master node:"
-                            aws ssm get-command-invocation \
-                                --command-id "\$CMD_ID" \
-                                --instance-id "${env.MASTER_INSTANCE_ID}" \
-                                --query "StandardErrorContent" \
-                                --output text \
-                                --region ${AWS_REGION}
-                            exit 1
-                        fi
-
-                        rm -rf /tmp/k8s-rendered
-                    """
+                            echo "[SUCCESS] Pushed GitOps tag update (${IMAGE_TAG}) to origin/main. ArgoCD will reconcile shortly."
+                        '''
+                    }
                 }
             }
         }
 
         // ---------------------------------------------------------------------
-        // Stage 5: Production Smoke Tests
+        // Stage 6: Production Smoke Tests (Waits for ArgoCD Poll & Rollout)
         // ---------------------------------------------------------------------
         stage('Smoke Test') {
+            when {
+                expression { env.SKIP_BUILD != 'true' }
+            }
             steps {
                 script {
-                    echo "Running smoke tests against Public ALB DNS: ${env.ALB_DNS}..."
-                    sh """
-                        echo "[1/4] Verifying ALB Target Group health check endpoint (/healthz)..."
-                        ALB_HEALTH=\$(curl -s -o /dev/null -w "%{http_code}" --retry 5 --retry-delay 5 --max-time 10 "http://${env.ALB_DNS}/healthz")
-                        echo "ALB /healthz HTTP Response Code: \$ALB_HEALTH"
-                        if [ "\$ALB_HEALTH" != "200" ]; then
-                            echo "[ERROR] ALB health check endpoint did not return 200 OK"
-                            exit 1
-                        fi
+                    echo "Running smoke tests against Public ALB DNS: ${env.ALB_DNS} (waiting up to 4 min for ArgoCD sync)..."
+                    sh '''
+                        set -eu
+                        MAX_ATTEMPTS=16
+                        SLEEP_SECONDS=15
+                        ATTEMPT=1
 
-                        echo "[2/4] Testing frontend-service UI root endpoint (/)..."
-                        FRONTEND_STATUS=\$(curl -s -o /dev/null -w "%{http_code}" --retry 5 --retry-delay 5 --max-time 10 "http://${env.ALB_DNS}/")
-                        echo "GET / HTTP Response Code: \$FRONTEND_STATUS"
-                        if [ "\$FRONTEND_STATUS" != "200" ]; then
-                            echo "[ERROR] frontend-service UI did not return 200 OK"
-                            exit 1
-                        fi
+                        while [ "$ATTEMPT" -le "$MAX_ATTEMPTS" ]; do
+                            ALL_OK=1
+                            echo "[Attempt ${ATTEMPT}/${MAX_ATTEMPTS}] Checking ALB endpoints..."
 
-                        echo "[3/4] Testing task-service API endpoint (/api/tasks)..."
-                        TASKS_STATUS=\$(curl -s -o /dev/null -w "%{http_code}" --retry 5 --retry-delay 5 --max-time 10 "http://${env.ALB_DNS}/api/tasks")
-                        echo "GET /api/tasks HTTP Response Code: \$TASKS_STATUS"
-                        if [ "\$TASKS_STATUS" != "200" ]; then
-                            echo "[ERROR] task-service API did not return 200 OK"
-                            exit 1
-                        fi
+                            for PATH_CHECK in "/healthz" "/" "/api/tasks" "/api/stats"; do
+                                CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "http://${ALB_DNS}${PATH_CHECK}" || true)
+                                echo "  GET ${PATH_CHECK} -> HTTP ${CODE}"
+                                if [ "$CODE" != "200" ]; then
+                                    ALL_OK=0
+                                fi
+                            done
 
-                        echo "[4/4] Testing stats-service API endpoint (/api/stats)..."
-                        STATS_STATUS=\$(curl -s -o /dev/null -w "%{http_code}" --retry 5 --retry-delay 5 --max-time 10 "http://${env.ALB_DNS}/api/stats")
-                        echo "GET /api/stats HTTP Response Code: \$STATS_STATUS"
-                        if [ "\$STATS_STATUS" != "200" ]; then
-                            echo "[ERROR] stats-service API did not return 200 OK"
-                            exit 1
-                        fi
+                            if [ "$ALL_OK" -eq 1 ]; then
+                                echo "=========================================================="
+                                echo " [SUCCESS] All Stage 3 Microservices Verified & Healthy!   "
+                                echo "=========================================================="
+                                exit 0
+                            fi
 
-                        echo "=========================================================="
-                        echo " [SUCCESS] All Stage 3 Microservices Verified & Healthy!   "
-                        echo "=========================================================="
-                    """
+                            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+                                echo "[INFO] Waiting ${SLEEP_SECONDS}s for ArgoCD sync & rollout before retry..."
+                                sleep "$SLEEP_SECONDS"
+                            fi
+                            ATTEMPT=$((ATTEMPT + 1))
+                        done
+
+                        echo "[ERROR] Smoke tests did not all return HTTP 200 within $((MAX_ATTEMPTS * SLEEP_SECONDS))s."
+                        exit 1
+                    '''
                 }
             }
         }
@@ -445,38 +466,21 @@ EOF
     post {
         failure {
             script {
-                echo "[ALERT] Pipeline execution failed! Initiating automated rollback on Master node..."
-                sh """
-                    if [ -n "${env.MASTER_INSTANCE_ID}" ] && [ "${env.MASTER_INSTANCE_ID}" != "None" ]; then
-                        echo "Triggering kubectl rollout undo via AWS SSM..."
-                        cat << EOF > /tmp/ssm-rollback-params.json
-{
-  "commands": [
-    "export KUBECONFIG=/etc/kubernetes/admin.conf",
-    "kubectl rollout undo deployment/task-service -n ${K8S_NAMESPACE} || true",
-    "kubectl rollout undo deployment/stats-service -n ${K8S_NAMESPACE} || true",
-    "kubectl rollout undo deployment/frontend-service -n ${K8S_NAMESPACE} || true"
-  ]
-}
-EOF
-                        aws ssm send-command \
-                            --instance-ids "${env.MASTER_INSTANCE_ID}" \
-                            --document-name "AWS-RunShellScript" \
-                            --comment "Automated Rollback on Deployment Failure" \
-                            --parameters file:///tmp/ssm-rollback-params.json \
-                            --region ${AWS_REGION} || true
-                        rm -f /tmp/ssm-rollback-params.json || true
-                    fi
-                """
+                if (env.SKIP_BUILD != 'true') {
+                    echo "[ALERT] Pipeline execution failed! Rollback is managed via GitOps/ArgoCD:"
+                    echo "  1. Inspect sync/health: kubectl get applications -n argocd && kubectl get pods -n ${K8S_NAMESPACE}"
+                    echo "  2. Revert the bad commit: git revert <commit-sha> && git push origin main"
+                    echo "  3. ArgoCD automated self-heal will reconcile the previous immutable image tags."
+                }
             }
         }
         always {
             script {
                 echo "Cleaning up local build workspace and dangling Docker images..."
-                sh """
+                sh '''
                     docker image prune -f || true
-                    rm -rf /tmp/k8s-rendered || true
-                """
+                    rm -f /tmp/ssm-secret-params.json /tmp/git-askpass-*.sh || true
+                '''
             }
         }
     }
