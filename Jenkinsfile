@@ -252,12 +252,12 @@ pipeline {
                         DATABASE_URL="postgresql://${DB_USER}:${ENCODED_PASS}@${DB_HOST}:${DB_PORT}/${DB_NAME}"
 
                         echo "[INFO] Preparing encoded Kubernetes secret creation payload..."
-                        B64_DB_URL=$(printf '%s' "$DATABASE_URL" | base64 | tr -d '\n')
-                        B64_DB_USER=$(printf '%s' "$DB_USER" | base64 | tr -d '\n')
-                        B64_DB_PASS=$(printf '%s' "$DB_PASS" | base64 | tr -d '\n')
+                        B64_DB_URL=$(printf '%s' "$DATABASE_URL" | base64 | tr -d '\\n')
+                        B64_DB_USER=$(printf '%s' "$DB_USER" | base64 | tr -d '\\n')
+                        B64_DB_PASS=$(printf '%s' "$DB_PASS" | base64 | tr -d '\\n')
 
                         # Build the full secret manifest in base64 to eliminate newline and quote escaping issues
-                        B64_SECRET_MANIFEST=$(cat <<EOF | base64 | tr -d '\n'
+                        B64_SECRET_MANIFEST=$(cat <<EOF | base64 | tr -d '\\n'
 apiVersion: v1
 kind: Secret
 metadata:
@@ -368,9 +368,9 @@ updates = [
 
 for placeholder, new_name in updates:
     pattern = re.compile(
-        r"(- name: " + re.escape(placeholder) + r"\r?\n"
-        r"\s+newName:\s*)[^\r\n]+(\r?\n"
-        r"\s+newTag:\s*)[^\r\n]+"
+        r"(- name: " + re.escape(placeholder) + r"\\r?\\n"
+        r"\\s+newName:\\s*)[^\\r\\n]+(\\r?\\n"
+        r"\\s+newTag:\\s*)[^\\r\\n]+"
     )
     text, count = pattern.subn(lambda m: f"{m.group(1)}{new_name}{m.group(2)}{image_tag}", text)
     if count != 1:
@@ -395,9 +395,9 @@ PYEOF
                             cat <<'EOF' > "$ASKPASS_SCRIPT"
 #!/bin/sh
 case "$1" in
-    *Username*) printf '%s\n' "$GIT_USER" ;;
-    *Password*) printf '%s\n' "$GIT_TOKEN" ;;
-    *)          printf '\n' ;;
+    *Username*) printf '%s\\n' "$GIT_USER" ;;
+    *Password*) printf '%s\\n' "$GIT_TOKEN" ;;
+    *)          printf '\\n' ;;
 esac
 EOF
                             chmod 700 "$ASKPASS_SCRIPT"
