@@ -14,10 +14,10 @@ resources:
 images:
   - name: TASK_IMAGE_PLACEHOLDER
     newName: 297681905096.dkr.ecr.ap-southeast-2.amazonaws.com/task-service
-    newTag: sha-0c00465
+    newTag: sha-17df5e4
   - name: STATS_IMAGE_PLACEHOLDER
     newName: 297681905096.dkr.ecr.ap-southeast-2.amazonaws.com/stats-service
-    newTag: sha-0c00465
+    newTag: sha-17df5e4
   - name: FRONTEND_IMAGE_PLACEHOLDER
     newName: 297681905096.dkr.ecr.ap-southeast-2.amazonaws.com/frontend-service
-    newTag: sha-0c00465
+    newTag: sha-17df5e4
