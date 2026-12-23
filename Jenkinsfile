@@ -23,6 +23,10 @@ pipeline {
         timeout(time: 30, unit: 'MINUTES')
     }
 
+    parameters {
+        booleanParam(name: 'FORCE_BUILD', defaultValue: false, description: 'Bypass [skip ci] check (use when rebuilding on a fresh cluster)')
+    }
+
     environment {
         AWS_DEFAULT_REGION   = 'ap-southeast-2'
         AWS_REGION           = 'ap-southeast-2'
@@ -43,10 +47,14 @@ pipeline {
                         returnStdout: true
                     ).trim()
 
-                    if (lastCommitMsg.contains('[skip ci]')) {
+                    if (lastCommitMsg.contains('[skip ci]') && !params.FORCE_BUILD) {
                         env.SKIP_BUILD = 'true'
-                        echo "[INFO] Commit message contains [skip ci]. Skipping build, secret sync, GitOps push, and smoke test stages."
+                        echo "[INFO] Commit message contains [skip ci] and FORCE_BUILD is false. Skipping build, secret sync, GitOps push, and smoke test stages."
                         return
+                    }
+
+                    if (lastCommitMsg.contains('[skip ci]') && params.FORCE_BUILD) {
+                        echo "[INFO] FORCE_BUILD=true: bypassing [skip ci] check for fresh cluster rebuild."
                     }
 
                     env.SKIP_BUILD = 'false'
